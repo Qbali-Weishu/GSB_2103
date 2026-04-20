@@ -10,6 +10,28 @@ from collections import defaultdict
 from pathlib import Path
 
 
+def subtract_calendar_months(date: datetime, months: int) -> datetime:
+    total_months = date.year * 12 + date.month - months
+    new_year = total_months // 12
+    new_month = total_months % 12
+    if new_month == 0:
+        new_year -= 1
+        new_month = 12
+    
+    new_day = date.day
+    while True:
+        try:
+            return datetime(new_year, new_month, new_day, date.hour, date.minute, date.second)
+        except ValueError:
+            new_day -= 1
+            if new_day < 1:
+                new_month -= 1
+                if new_month < 1:
+                    new_month = 12
+                    new_year -= 1
+                new_day = 31
+
+
 def get_config_path() -> str:
     script_dir = Path(__file__).parent.absolute()
     config_path = script_dir / "config.json"
@@ -363,8 +385,8 @@ class AccountsReceivableAnalyzer:
             else:
                 return {'direction': 'stable', 'magnitude': 0.0}
         
-        lookback_days = general_config["trend_months_lookback"] * 30
-        cutoff_date = self._latest_invoice_date - timedelta(days=lookback_days)
+        lookback_months = general_config["trend_months_lookback"]
+        cutoff_date = subtract_calendar_months(self._latest_invoice_date, lookback_months)
         
         recent_data = []
         for days, inv_date in zip(collection_days, invoice_dates):
@@ -502,6 +524,9 @@ class CreditRatingSystem:
             for key in score_breakdown:
                 score_breakdown[key]['weighted'] = round(
                     score_breakdown[key]['weighted'] * compression_ratio, 4
+                )
+                score_breakdown[key]['score'] = round(
+                    score_breakdown[key]['score'] * compression_ratio, 2
                 )
             total_score = effective_max_score
         elif raw_total_score < 0:

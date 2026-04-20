@@ -157,6 +157,24 @@ def generate_demo_data(config: Optional[Dict] = None) -> List[Dict]:
     total_target_records = config.get("data_generation", {}).get("total_records", 200)
     credit_terms = config.get("data_generation", {}).get("credit_terms", 30)
     
+    profiles_config = config.get("data_generation", {}).get("profiles", {})
+    max_collection_days = 0
+    for profile_name, p_config in profiles_config.items():
+        if profile_name == "risk":
+            max_days = p_config.get("base_days_end", 80) + p_config.get("jitter_max", 10)
+        elif profile_name == "mixed":
+            max_days = max(
+                p_config.get("first_half_days_max", 30),
+                p_config.get("second_half_days_max", 60)
+            )
+        else:
+            max_days = p_config.get("days_max", 50)
+            if "overdue_days_max" in p_config:
+                max_days = max(max_days, p_config["overdue_days_max"])
+        max_collection_days = max(max_collection_days, max_days)
+    
+    invoice_end_date = end_date - timedelta(days=max_collection_days)
+    
     customers_in_use = CUSTOMER_PROFILES[:min(20, len(CUSTOMER_PROFILES))]
     
     base_invoices_per_customer = total_target_records // len(customers_in_use)
@@ -164,11 +182,20 @@ def generate_demo_data(config: Optional[Dict] = None) -> List[Dict]:
     
     for idx, (customer_name, profile) in enumerate(customers_in_use):
         num_invoices = base_invoices_per_customer + (1 if idx < extra_invoices else 0)
-        invoice_dates = generate_invoice_dates(start_date, end_date, num_invoices)
+        invoice_dates = generate_invoice_dates(start_date, invoice_end_date, num_invoices)
         
         for inv_idx, invoice_date in enumerate(invoice_dates):
             collection_days, is_overdue = generate_collection_days(profile, inv_idx, num_invoices, config)
             actual_collection_date = invoice_date + timedelta(days=collection_days)
+            
+            if actual_collection_date > end_date:
+                max_possible_days = (end_date - invoice_date).days
+                if max_possible_days >= 0:
+                    collection_days = max_possible_days
+                    actual_collection_date = end_date
+                else:
+                    continue
+            
             invoice_amount = generate_invoice_amount(profile, config)
             
             record = {
