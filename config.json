@@ -3,7 +3,9 @@
         "credit_terms_days": 30,
         "trend_months_lookback": 6,
         "min_records_for_trend": 3,
-        "max_score": 100.0
+        "max_score": 100.0,
+        "max_score_worsening_trend": 95.0,
+        "fallback_to_old_data_if_no_recent": false
     },
     
     "rating_weights": {

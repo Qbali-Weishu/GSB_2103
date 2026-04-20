@@ -370,11 +370,15 @@ class AccountsReceivableAnalyzer:
             if inv_date >= cutoff_date:
                 recent_data.append((days, inv_date))
         
-        if len(recent_data) < min_records:
-            recent_data = list(zip(collection_days, invoice_dates))[-6:]
+        fallback_enabled = general_config.get("fallback_to_old_data_if_no_recent", False)
         
-        if len(recent_data) < 2:
-            return {'direction': 'stable', 'magnitude': 0.0}
+        if len(recent_data) < min_records:
+            if fallback_enabled:
+                recent_data = list(zip(collection_days, invoice_dates))[-6:]
+                if len(recent_data) < min_records:
+                    return {'direction': 'stable', 'magnitude': 0.0}
+            else:
+                return {'direction': 'stable', 'magnitude': 0.0}
         
         days_list = [d for d, _ in recent_data]
         
@@ -485,7 +489,12 @@ class CreditRatingSystem:
             }
         
         total_score = sum(item['weighted'] for item in score_breakdown.values())
-        total_score = max(0.0, min(total_score, self.max_score))
+        
+        if metrics.trend_direction == 'worsening':
+            max_score_for_worsening = self.config["general"].get("max_score_worsening_trend", 95.0)
+            total_score = max(0.0, min(total_score, max_score_for_worsening))
+        else:
+            total_score = max(0.0, min(total_score, self.max_score))
         
         try:
             rating = self._determine_rating(total_score)
@@ -558,19 +567,15 @@ class CreditRatingSystem:
         
         overdue_ratio = min(overdue_ratio, 1.0)
         
-        if overdue_ratio <= config["low"]:
-            ratio = overdue_ratio / config["low"]
-            return config["score_low"] - ratio * config["range_low_to_medium"]
-        
-        elif overdue_ratio <= config["medium"]:
-            ratio = (overdue_ratio - config["low"]) / (config["medium"] - config["low"])
-            score_after_low = config["score_low"] - config["range_low_to_medium"]
-            return score_after_low - ratio * config["range_medium_to_high"]
+        if overdue_ratio <= config["medium"]:
+            ratio = overdue_ratio / config["medium"]
+            score_drop = config["score_low"] - config["score_medium"]
+            return config["score_low"] - ratio * score_drop
         
         elif overdue_ratio <= config["high"]:
-            score_after_medium = config["score_low"] - config["range_low_to_medium"] - config["range_medium_to_high"]
             ratio = (overdue_ratio - config["medium"]) / (config["high"] - config["medium"])
-            return max(0.0, score_after_medium - ratio * score_after_medium)
+            score_drop = config["score_medium"] - config["score_high"]
+            return config["score_medium"] - ratio * score_drop
         
         else:
             return 0.0
@@ -667,8 +672,14 @@ class CreditRatingSystem:
         parts.append("=== 综合评价 ===")
         
         if rating == '优质':
-            parts.append("该客户信用状况优秀，回款及时且稳定，逾期极少。")
-            parts.append("建议: 可给予优惠信用政策，优先维护客户关系。")
+            if metrics.trend_direction == 'worsening':
+                parts.append("⚠️ 警告: 该客户虽评级为优质，但回款趋势正在恶化！")
+                parts.append("该客户历史信用状况优秀，回款及时且稳定，逾期极少。")
+                parts.append("但近期回款速度有恶化迹象，需要密切关注。")
+                parts.append("建议: 维持当前信用政策，但增加跟踪频率，密切关注回款趋势变化。")
+            else:
+                parts.append("该客户信用状况优秀，回款及时且稳定，逾期极少。")
+                parts.append("建议: 可给予优惠信用政策，优先维护客户关系。")
         elif rating == '正常':
             parts.append("该客户信用状况良好，回款基本正常，偶有小幅逾期。")
             parts.append("建议: 保持常规信用政策，定期跟踪回款情况。")
