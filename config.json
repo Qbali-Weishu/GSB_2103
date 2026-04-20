@@ -1,0 +1,138 @@
+{
+    "general": {
+        "credit_terms_days": 30,
+        "trend_months_lookback": 6,
+        "min_records_for_trend": 3,
+        "max_score": 100.0,
+        "max_score_worsening_trend": 95.0,
+        "fallback_to_old_data_if_no_recent": false
+    },
+    
+    "rating_weights": {
+        "avg_collection_days": 0.35,
+        "collection_stability": 0.25,
+        "overdue_ratio": 0.30,
+        "trend": 0.10
+    },
+    
+    "rating_tiers": [
+        {"rating": "优质", "min_score": 85.0, "max_score": 999.0},
+        {"rating": "正常", "min_score": 60.0, "max_score": 85.0},
+        {"rating": "关注", "min_score": 35.0, "max_score": 60.0},
+        {"rating": "风险", "min_score": -999.0, "max_score": 35.0}
+    ],
+    
+    "scoring_thresholds": {
+        "avg_days": {
+            "excellent": 25.0,
+            "good": 35.0,
+            "concern": 50.0,
+            "score_excellent": 100.0,
+            "score_good": 70.0,
+            "score_concern": 35.0,
+            "score_poor": 0.0,
+            "range_excellent_to_good": 30.0,
+            "range_good_to_concern": 35.0,
+            "range_concern_to_poor": 30.0
+        },
+        
+        "stability": {
+            "stable": 5.0,
+            "moderate": 10.0,
+            "volatile": 15.0,
+            "score_stable": 100.0,
+            "score_moderate": 60.0,
+            "score_volatile": 30.0,
+            "score_poor": 0.0,
+            "range_stable_to_moderate": 40.0,
+            "range_moderate_to_volatile": 30.0,
+            "range_volatile_to_poor": 20.0
+        },
+        
+        "overdue": {
+            "low": 0.10,
+            "medium": 0.30,
+            "high": 0.50,
+            "score_low": 100.0,
+            "score_medium": 50.0,
+            "score_high": 0.0,
+            "range_low_to_medium": 20.0,
+            "range_medium_to_high": 50.0
+        },
+        
+        "trend": {
+            "improving_slope_threshold": -0.5,
+            "worsening_slope_threshold": 0.5,
+            "stable_score": 90.0,
+            "improving_bonus_per_slope": 10.0,
+            "max_improving_bonus": 20.0,
+            "worsening_penalty_per_slope": 10.0,
+            "max_worsening_penalty": 40.0,
+            "min_trend_score": 50.0
+        }
+    },
+    
+    "data_generation": {
+        "total_records": 200,
+        "date_range_days": 730,
+        "credit_terms": 30,
+        
+        "profiles": {
+            "excellent": {
+                "days_min": 15,
+                "days_max": 25,
+                "overdue_probability": 0.0,
+                "amount_min": 50000,
+                "amount_max": 200000
+            },
+            "normal": {
+                "days_min": 25,
+                "days_max": 35,
+                "overdue_probability": 0.15,
+                "overdue_days_min": 35,
+                "overdue_days_max": 45,
+                "amount_min": 20000,
+                "amount_max": 100000
+            },
+            "watch": {
+                "days_min": 30,
+                "days_max": 50,
+                "overdue_probability": 0.35,
+                "overdue_days_min": 45,
+                "overdue_days_max": 60,
+                "amount_min": 10000,
+                "amount_max": 80000
+            },
+            "risk": {
+                "base_days_start": 40,
+                "base_days_end": 80,
+                "overdue_probability_start": 0.6,
+                "overdue_probability_end": 0.9,
+                "jitter_min": -5,
+                "jitter_max": 10,
+                "min_days": 35,
+                "amount_min": 5000,
+                "amount_max": 50000
+            },
+            "mixed": {
+                "first_half_days_min": 20,
+                "first_half_days_max": 30,
+                "first_half_overdue_prob": 0.1,
+                "second_half_days_min": 40,
+                "second_half_days_max": 60,
+                "second_half_overdue_prob": 0.5,
+                "amount_min": 15000,
+                "amount_max": 120000
+            }
+        }
+    },
+    
+    "error_handling": {
+        "missing_customer_name": "UNKNOWN",
+        "invalid_date_fallback_days": 30,
+        "min_invoice_amount": 0.0,
+        "max_invoice_amount": 999999999.99,
+        "min_collection_days": 0,
+        "max_collection_days": 999
+    }
+}
