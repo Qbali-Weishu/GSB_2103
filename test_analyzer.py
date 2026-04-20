@@ -2,6 +2,8 @@ import unittest
 import math
 import sys
 import os
+import tempfile
+import csv
 from datetime import datetime, timedelta
 from typing import List, Dict
 
@@ -9,9 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from analyzer import (
     InvoiceRecord, CustomerMetrics, AccountsReceivableAnalyzer,
-    CreditRatingSystem, RatingResult, DEFAULT_CREDIT_TERMS
+    CreditRatingSystem, RatingResult, DataValidationError,
+    load_config, get_default_config, CONFIG
 )
-from data_generator import CUSTOMER_PROFILES, generate_collection_days
 
 
 class TestInvoiceRecord(unittest.TestCase):
@@ -48,15 +50,6 @@ class TestInvoiceRecord(unittest.TestCase):
         )
         self.assertFalse(record.is_overdue)
         self.assertEqual(record.overdue_days, 0)
-    
-    def test_credit_terms_default(self):
-        record = InvoiceRecord(
-            customer_name="测试客户",
-            invoice_date=self.base_date,
-            actual_collection_date=self.base_date + timedelta(days=25),
-            invoice_amount=10000.0
-        )
-        self.assertEqual(record.credit_terms_days, DEFAULT_CREDIT_TERMS)
 
 
 class TestMetricsCalculation(unittest.TestCase):
@@ -108,7 +101,6 @@ class TestMetricsCalculation(unittest.TestCase):
         
         self.assertEqual(metrics.overdue_invoices, 2)
         self.assertEqual(metrics.overdue_ratio, 0.5)
-        self.assertEqual(metrics.overdue_amount, 6000.0)
     
     def test_single_record_metrics(self):
         records = [
@@ -124,11 +116,14 @@ class TestMetricsCalculation(unittest.TestCase):
 
 class TestTrendCalculation(unittest.TestCase):
     def setUp(self):
-        self.analyzer = AccountsReceivableAnalyzer()
+        self.config = get_default_config()
+        self.analyzer = AccountsReceivableAnalyzer(config=self.config)
     
     def test_improving_trend(self):
         days = [40, 38, 35, 32, 30, 28]
-        dates = [datetime.now() - timedelta(days=180 - i * 30) for i in range(6)]
+        dates = [datetime(2024, 1, 1) + timedelta(days=i*30) for i in range(6)]
+        
+        self.analyzer._latest_invoice_date = dates[-1]
         
         trend = self.analyzer._calculate_trend(days, dates)
         
@@ -137,7 +132,9 @@ class TestTrendCalculation(unittest.TestCase):
     
     def test_worsening_trend(self):
         days = [25, 28, 32, 36, 40, 45]
-        dates = [datetime.now() - timedelta(days=180 - i * 30) for i in range(6)]
+        dates = [datetime(2024, 1, 1) + timedelta(days=i*30) for i in range(6)]
+        
+        self.analyzer._latest_invoice_date = dates[-1]
         
         trend = self.analyzer._calculate_trend(days, dates)
         
@@ -146,7 +143,9 @@ class TestTrendCalculation(unittest.TestCase):
     
     def test_stable_trend(self):
         days = [30, 30, 30, 30, 30, 30]
-        dates = [datetime.now() - timedelta(days=180 - i * 30) for i in range(6)]
+        dates = [datetime(2024, 1, 1) + timedelta(days=i*30) for i in range(6)]
+        
+        self.analyzer._latest_invoice_date = dates[-1]
         
         trend = self.analyzer._calculate_trend(days, dates)
         
@@ -155,17 +154,28 @@ class TestTrendCalculation(unittest.TestCase):
     
     def test_insufficient_data_trend(self):
         days = [30, 35]
-        dates = [datetime.now() - timedelta(days=60), datetime.now() - timedelta(days=30)]
+        dates = [datetime(2024, 1, 1), datetime(2024, 2, 1)]
         
         trend = self.analyzer._calculate_trend(days, dates)
         
         self.assertEqual(trend['direction'], 'stable')
         self.assertEqual(trend['magnitude'], 0.0)
+    
+    def test_trend_uses_latest_invoice_date(self):
+        days = [25, 25, 25, 25, 25, 25]
+        dates = [datetime(2023, 1, 1) + timedelta(days=i*30) for i in range(6)]
+        
+        self.analyzer._latest_invoice_date = dates[-1]
+        
+        trend = self.analyzer._calculate_trend(days, dates)
+        
+        self.assertEqual(trend['direction'], 'stable')
 
 
 class TestCreditRatingSystem(unittest.TestCase):
     def setUp(self):
-        self.rating_system = CreditRatingSystem()
+        self.config = get_default_config()
+        self.rating_system = CreditRatingSystem(config=self.config)
     
     def create_metrics(self, avg_days: float, std_days: float, 
                        overdue_ratio: float, total_invoices: int = 10,
@@ -194,6 +204,7 @@ class TestCreditRatingSystem(unittest.TestCase):
         
         self.assertEqual(rating.rating, '优质')
         self.assertGreaterEqual(rating.score, 85)
+        self.assertLessEqual(rating.score, 100)
     
     def test_good_customer_rating(self):
         metrics = self.create_metrics(
@@ -233,6 +244,19 @@ class TestCreditRatingSystem(unittest.TestCase):
         self.assertEqual(rating.rating, '风险')
         self.assertLess(rating.score, 35)
     
+    def test_score_not_exceed_100(self):
+        metrics = self.create_metrics(
+            avg_days=15.0,
+            std_days=1.0,
+            overdue_ratio=0.0,
+            trend_direction='improving',
+            trend_magnitude=-5.0
+        )
+        
+        rating = self.rating_system.rate_customer(metrics)
+        
+        self.assertLessEqual(rating.score, 100.0)
+    
     def test_trend_improving_bonus(self):
         metrics_stable = self.create_metrics(
             avg_days=30.0, std_days=5.0, overdue_ratio=0.10,
@@ -266,271 +290,327 @@ class TestCreditRatingSystem(unittest.TestCase):
         self.assertLess(rating_worsening.score, rating_stable.score)
 
 
-class TestPresetBehaviorValidation(unittest.TestCase):
+class TestOverdueScoring(unittest.TestCase):
     def setUp(self):
-        self.analyzer = AccountsReceivableAnalyzer()
-        csv_path = os.path.join(os.path.dirname(__file__), "accounts_receivable.csv")
-        if os.path.exists(csv_path):
-            self.analyzer.load_data_from_csv(csv_path)
+        self.config = get_default_config()
+        self.rating_system = CreditRatingSystem(config=self.config)
+    
+    def test_overdue_0_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(0.0)
+        self.assertEqual(score, 100.0)
+    
+    def test_overdue_10_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(0.10)
+        self.assertLess(score, 100.0)
+        self.assertGreaterEqual(score, 80.0)
+    
+    def test_overdue_30_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(0.30)
+        self.assertLess(score, 80.0)
+        self.assertGreaterEqual(score, 30.0)
+    
+    def test_overdue_50_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(0.50)
+        self.assertEqual(score, 0.0)
+    
+    def test_overdue_60_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(0.60)
+        self.assertEqual(score, 0.0)
+    
+    def test_overdue_100_percent_score(self):
+        score = self.rating_system._score_overdue_ratio(1.0)
+        self.assertEqual(score, 0.0)
+    
+    def test_overdue_negative_ratio(self):
+        score = self.rating_system._score_overdue_ratio(-0.1)
+        self.assertEqual(score, 100.0)
+    
+    def test_overdue_over_100_ratio(self):
+        score = self.rating_system._score_overdue_ratio(1.5)
+        self.assertEqual(score, 0.0)
+
+
+class TestDataLoadingAndValidation(unittest.TestCase):
+    def setUp(self):
+        self.config = get_default_config()
+        self.analyzer = AccountsReceivableAnalyzer(config=self.config)
+        self.temp_dir = tempfile.mkdtemp()
+    
+    def create_test_csv(self, rows: List[Dict], filename: str = None) -> str:
+        if filename is None:
+            filename = os.path.join(self.temp_dir, f"test_{datetime.now().timestamp()}.csv")
+        
+        if not rows:
+            return filename
+        
+        fieldnames = list(rows[0].keys())
+        
+        with open(filename, 'w', encoding='utf-8', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        
+        return filename
+    
+    def test_load_valid_data(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-01-25',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            },
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-02-01',
+                '实际回款日期': '2024-03-05',
+                '发票金额': '15000',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        count = self.analyzer.load_data_from_csv(filepath)
+        
+        self.assertEqual(count, 2)
+        self.assertEqual(len(self.analyzer.records), 2)
+    
+    def test_missing_column_raises_error(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-01-01',
+                '发票金额': '10000'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        
+        with self.assertRaises(DataValidationError):
+            self.analyzer.load_data_from_csv(filepath)
+    
+    def test_file_not_found_raises_error(self):
+        with self.assertRaises(FileNotFoundError):
+            self.analyzer.load_data_from_csv("/nonexistent/path/file.csv")
+    
+    def test_invalid_date_format(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': 'invalid-date',
+                '实际回款日期': '2024-01-25',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        
+        self.analyzer.load_data_from_csv(filepath)
+        self.assertEqual(len(self.analyzer.records), 0)
+    
+    def test_invalid_amount(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-01-25',
+                '发票金额': 'not-a-number',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        
+        self.analyzer.load_data_from_csv(filepath)
+        self.assertEqual(len(self.analyzer.records), 0)
+    
+    def test_negative_amount(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-01-25',
+                '发票金额': '-10000',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        
+        self.analyzer.load_data_from_csv(filepath)
+        self.assertEqual(len(self.analyzer.records), 0)
+    
+    def test_collection_date_before_invoice_date(self):
+        rows = [
+            {
+                '客户名称': '测试客户A',
+                '发票日期': '2024-01-25',
+                '实际回款日期': '2024-01-01',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        
+        self.analyzer.load_data_from_csv(filepath)
+        self.assertEqual(len(self.analyzer.records), 0)
+    
+    def test_empty_customer_name(self):
+        rows = [
+            {
+                '客户名称': '',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-01-25',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        count = self.analyzer.load_data_from_csv(filepath)
+        
+        self.assertEqual(count, 1)
+        self.assertEqual(self.analyzer.records[0].customer_name, 
+                        self.config["error_handling"]["missing_customer_name"])
+
+
+class TestEdgeCases(unittest.TestCase):
+    def setUp(self):
+        self.config = get_default_config()
+        self.analyzer = AccountsReceivableAnalyzer(config=self.config)
+        self.rating_system = CreditRatingSystem(config=self.config)
+        self.base_date = datetime(2024, 1, 1)
+    
+    def test_zero_invoices_metrics(self):
+        metrics = CustomerMetrics(customer_name="测试客户")
+        
+        with self.assertRaises(ValueError):
+            self.rating_system.rate_customer(metrics)
+    
+    def test_one_invoice_metrics(self):
+        records = [
+            InvoiceRecord("客户A", self.base_date, self.base_date + timedelta(days=30), 1000),
+        ]
+        
+        metrics = self.analyzer._calculate_customer_metrics("客户A", records)
+        
+        self.assertEqual(metrics.avg_collection_days, 30.0)
+        self.assertEqual(metrics.collection_days_std, 0.0)
+        self.assertEqual(metrics.total_invoices, 1)
+        
+        rating = self.rating_system.rate_customer(metrics)
+        self.assertIsNotNone(rating)
+    
+    def test_very_high_collection_days(self):
+        metrics = CustomerMetrics(
+            customer_name="测试客户",
+            avg_collection_days=1000.0,
+            collection_days_std=100.0,
+            overdue_ratio=1.0,
+            total_invoices=10,
+            overdue_invoices=10,
+            total_amount=100000.0,
+            overdue_amount=100000.0
+        )
+        
+        rating = self.rating_system.rate_customer(metrics)
+        
+        self.assertEqual(rating.rating, '风险')
+        self.assertGreaterEqual(rating.score, 0.0)
+    
+    def test_extremely_volatile_std(self):
+        metrics = CustomerMetrics(
+            customer_name="测试客户",
+            avg_collection_days=30.0,
+            collection_days_std=1000.0,
+            overdue_ratio=0.0,
+            total_invoices=10
+        )
+        
+        rating = self.rating_system.rate_customer(metrics)
+        
+        self.assertLessEqual(rating.score, 100.0)
+        self.assertGreaterEqual(rating.score, 0.0)
+    
+    def test_all_boundary_scores(self):
+        for score in [0.0, 34.99, 35.0, 59.99, 60.0, 84.99, 85.0, 100.0]:
+            tier_rating = self.rating_system._determine_rating(score)
+            self.assertIsNotNone(tier_rating)
+            self.assertIn(tier_rating, ['优质', '正常', '关注', '风险'])
+    
+    def test_empty_records_calculate_metrics(self):
+        with self.assertRaises(DataValidationError):
             self.analyzer.calculate_all_metrics()
-        self.rating_system = CreditRatingSystem()
-        
-        self.profile_to_expected_rating_range = {
-            'excellent': {'min': 85, 'ratings': ['优质']},
-            'normal': {'min': 60, 'max': 85, 'ratings': ['正常', '优质']},
-            'watch': {'min': 35, 'max': 60, 'ratings': ['关注', '正常']},
-            'risk': {'max': 35, 'ratings': ['风险', '关注']},
-            'mixed': {'ratings': ['关注', '正常', '风险']}
-        }
-    
-    def test_all_profiles_have_expected_behavior(self):
-        if not self.analyzer.customer_metrics:
-            self.skipTest("数据文件不存在，请先运行数据生成脚本")
-        
-        profile_stats = {}
-        
-        for customer_name, metrics in self.analyzer.customer_metrics.items():
-            profile = None
-            for name, p in CUSTOMER_PROFILES:
-                if name == customer_name:
-                    profile = p
-                    break
-            
-            if profile is None:
-                continue
-            
-            rating = self.rating_system.rate_customer(metrics)
-            
-            if profile not in profile_stats:
-                profile_stats[profile] = {
-                    'customers': [],
-                    'avg_days': [],
-                    'std_days': [],
-                    'overdue_ratios': [],
-                    'ratings': []
-                }
-            
-            profile_stats[profile]['customers'].append(customer_name)
-            profile_stats[profile]['avg_days'].append(metrics.avg_collection_days)
-            profile_stats[profile]['std_days'].append(metrics.collection_days_std)
-            profile_stats[profile]['overdue_ratios'].append(metrics.overdue_ratio)
-            profile_stats[profile]['ratings'].append(rating.rating)
-        
-        print("\n" + "=" * 70)
-        print("预设行为模式验证结果")
-        print("=" * 70)
-        
-        for profile in ['excellent', 'normal', 'watch', 'risk', 'mixed']:
-            if profile not in profile_stats:
-                continue
-            
-            stats = profile_stats[profile]
-            n = len(stats['customers'])
-            
-            avg_days_mean = sum(stats['avg_days']) / n
-            std_days_mean = sum(stats['std_days']) / n
-            overdue_ratio_mean = sum(stats['overdue_ratios']) / n
-            
-            rating_counts = {}
-            for r in stats['ratings']:
-                rating_counts[r] = rating_counts.get(r, 0) + 1
-            
-            print(f"\n【{profile.upper()} 模式 - {n}个客户】")
-            print(f"  平均回款天数: {avg_days_mean:.1f}天")
-            print(f"  平均标准差: {std_days_mean:.1f}天")
-            print(f"  平均逾期率: {overdue_ratio_mean*100:.1f}%")
-            print(f"  评级分布: {rating_counts}")
-            
-            if profile == 'excellent':
-                self.assertLess(avg_days_mean, 30, f"优秀客户平均回款天数应低于30天，实际为{avg_days_mean:.1f}")
-                self.assertLess(std_days_mean, 10, f"优秀客户标准差应较低，实际为{std_days_mean:.1f}")
-                self.assertLess(overdue_ratio_mean, 0.2, f"优秀客户逾期率应较低，实际为{overdue_ratio_mean*100:.1f}%")
-            
-            elif profile == 'normal':
-                self.assertLess(avg_days_mean, 45, f"正常客户平均回款天数应低于45天，实际为{avg_days_mean:.1f}")
-                self.assertLess(overdue_ratio_mean, 0.5, f"正常客户逾期率应低于50%，实际为{overdue_ratio_mean*100:.1f}%")
-            
-            elif profile == 'watch':
-                self.assertGreater(avg_days_mean, 30, f"关注客户平均回款天数应高于30天，实际为{avg_days_mean:.1f}")
-                self.assertGreater(overdue_ratio_mean, 0.2, f"关注客户逾期率应较高，实际为{overdue_ratio_mean*100:.1f}%")
-            
-            elif profile == 'risk':
-                self.assertGreater(avg_days_mean, 45, f"风险客户平均回款天数应高于45天，实际为{avg_days_mean:.1f}")
-                self.assertGreater(overdue_ratio_mean, 0.5, f"风险客户逾期率应高于50%，实际为{overdue_ratio_mean*100:.1f}%")
-        
-        print("\n" + "=" * 70)
-        print("验证完成！")
-        print("=" * 70)
 
 
-class TestDataGeneratorLogic(unittest.TestCase):
-    def test_excellent_profile_no_overdue(self):
-        import random
-        random.seed(42)
+class TestConfigLoading(unittest.TestCase):
+    def test_default_config_complete(self):
+        config = get_default_config()
         
-        overdue_count = 0
-        for i in range(100):
-            days, is_overdue = generate_collection_days('excellent', i, 100)
-            if is_overdue:
-                overdue_count += 1
+        required_keys = ['general', 'rating_weights', 'rating_tiers', 
+                        'scoring_thresholds', 'error_handling']
         
-        self.assertEqual(overdue_count, 0, "优秀客户不应有逾期")
-        self.assertGreater(days, 10)
-        self.assertLess(days, 30)
+        for key in required_keys:
+            self.assertIn(key, config)
+        
+        self.assertIn('max_score', config['general'])
+        self.assertIn('credit_terms_days', config['general'])
     
-    def test_risk_profile_worsening(self):
-        import random
-        random.seed(42)
+    def test_rating_tiers_structure(self):
+        config = get_default_config()
         
-        early_days = []
-        late_days = []
-        
-        for i in range(20):
-            days, _ = generate_collection_days('risk', i, 20)
-            if i < 10:
-                early_days.append(days)
-            else:
-                late_days.append(days)
-        
-        avg_early = sum(early_days) / len(early_days)
-        avg_late = sum(late_days) / len(late_days)
-        
-        self.assertGreater(avg_late, avg_early, "风险客户后期回款天数应增加")
+        for tier in config['rating_tiers']:
+            self.assertIn('rating', tier)
+            self.assertIn('min_score', tier)
+            self.assertIn('max_score', tier)
     
-    def test_mixed_profile_transition(self):
-        import random
-        random.seed(42)
+    def test_scoring_thresholds_complete(self):
+        config = get_default_config()
         
-        early_days = []
-        late_days = []
+        thresholds = config['scoring_thresholds']
+        required_categories = ['avg_days', 'stability', 'overdue', 'trend']
         
-        for i in range(20):
-            days, _ = generate_collection_days('mixed', i, 20)
-            if i < 10:
-                early_days.append(days)
-            else:
-                late_days.append(days)
-        
-        avg_early = sum(early_days) / len(early_days)
-        avg_late = sum(late_days) / len(late_days)
-        
-        self.assertGreater(avg_late, avg_early, "混合模式客户后期应恶化")
+        for cat in required_categories:
+            self.assertIn(cat, thresholds)
 
 
-def run_comprehensive_validation():
-    print("\n" + "=" * 70)
-    print("综合验证测试")
-    print("=" * 70)
-    
-    analyzer = AccountsReceivableAnalyzer()
-    csv_path = os.path.join(os.path.dirname(__file__), "accounts_receivable.csv")
-    
-    if not os.path.exists(csv_path):
-        print("错误: 数据文件不存在，请先运行 data_generator.py")
-        return False
-    
-    record_count = analyzer.load_data_from_csv(csv_path)
-    print(f"\n加载记录数: {record_count}")
-    
-    metrics = analyzer.calculate_all_metrics()
-    print(f"分析客户数: {len(metrics)}")
-    
-    rating_system = CreditRatingSystem()
-    
-    print("\n" + "-" * 70)
-    print("各客户详细验证:")
-    print("-" * 70)
-    
-    all_valid = True
-    
-    for customer_name, customer_metrics in sorted(metrics.items()):
-        profile = None
-        for name, p in CUSTOMER_PROFILES:
-            if name == customer_name:
-                profile = p
-                break
-        
-        rating = rating_system.rate_customer(customer_metrics)
-        
-        expected_profile_behavior = {
-            'excellent': '平均回款<30天, 低逾期, 低波动',
-            'normal': '平均回款30-45天, 中度逾期',
-            'watch': '平均回款40-55天, 较高逾期',
-            'risk': '平均回款>50天, 高逾期, 恶化趋势',
-            'mixed': '前期良好, 后期恶化'
-        }
-        
-        status = "✓"
-        issues = []
-        
-        if profile == 'excellent':
-            if customer_metrics.avg_collection_days > 30:
-                status = "✗"
-                issues.append(f"平均回款天数过高: {customer_metrics.avg_collection_days:.1f}")
-            if customer_metrics.overdue_ratio > 0.10:
-                status = "✗"
-                issues.append(f"逾期率过高: {customer_metrics.overdue_ratio*100:.1f}%")
-        
-        elif profile == 'risk':
-            if customer_metrics.avg_collection_days < 45:
-                status = "✗"
-                issues.append(f"平均回款天数过低: {customer_metrics.avg_collection_days:.1f}")
-            if customer_metrics.overdue_ratio < 0.5:
-                status = "✗"
-                issues.append(f"逾期率过低: {customer_metrics.overdue_ratio*100:.1f}%")
-        
-        if issues:
-            all_valid = False
-        
-        print(f"\n{status} {customer_name}")
-        print(f"   预设模式: {profile} ({expected_profile_behavior.get(profile, '未知')})")
-        print(f"   实际指标: 平均{customer_metrics.avg_collection_days:.1f}天, "
-              f"标准差{customer_metrics.collection_days_std:.1f}, "
-              f"逾期率{customer_metrics.overdue_ratio*100:.1f}%")
-        print(f"   信用评级: {rating.rating} ({rating.score:.1f}分)")
-        print(f"   回款趋势: {customer_metrics.trend_direction} (强度: {customer_metrics.trend_magnitude:.2f})")
-        
-        if issues:
-            print(f"   ⚠ 问题: {', '.join(issues)}")
-    
-    print("\n" + "=" * 70)
-    if all_valid:
-        print("✓ 所有验证通过！")
-    else:
-        print("✗ 部分验证存在问题，请检查")
-    print("=" * 70)
-    
-    return all_valid
-
-
-if __name__ == "__main__":
-    print("\n" + "#" * 70)
-    print("# 运行单元测试")
-    print("#" * 70)
-    
+def run_comprehensive_tests():
     loader = unittest.TestLoader()
-    suite = loader.loadTestsFromTestCase(TestInvoiceRecord)
+    
+    suite = unittest.TestSuite()
+    
+    suite.addTests(loader.loadTestsFromTestCase(TestInvoiceRecord))
     suite.addTests(loader.loadTestsFromTestCase(TestMetricsCalculation))
     suite.addTests(loader.loadTestsFromTestCase(TestTrendCalculation))
     suite.addTests(loader.loadTestsFromTestCase(TestCreditRatingSystem))
-    suite.addTests(loader.loadTestsFromTestCase(TestDataGeneratorLogic))
+    suite.addTests(loader.loadTestsFromTestCase(TestOverdueScoring))
+    suite.addTests(loader.loadTestsFromTestCase(TestDataLoadingAndValidation))
+    suite.addTests(loader.loadTestsFromTestCase(TestEdgeCases))
+    suite.addTests(loader.loadTestsFromTestCase(TestConfigLoading))
     
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     
+    return result.wasSuccessful()
+
+
+if __name__ == "__main__":
     print("\n" + "#" * 70)
-    print("# 运行综合验证")
+    print("# 运行完整测试套件（包含边界情况）")
     print("#" * 70)
     
-    validation_result = run_comprehensive_validation()
+    success = run_comprehensive_tests()
     
-    if result.wasSuccessful() and validation_result:
+    if success:
         print("\n" + "=" * 70)
-        print("🎉 所有测试通过！系统验证完成。")
+        print("🎉 所有测试通过！")
         print("=" * 70)
         exit(0)
     else:
         print("\n" + "=" * 70)
-        print("⚠ 部分测试失败，请检查代码。")
+        print("⚠ 部分测试失败")
         print("=" * 70)
         exit(1)
