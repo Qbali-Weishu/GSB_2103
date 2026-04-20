@@ -40,13 +40,15 @@ def get_default_config() -> Dict[str, Any]:
             "credit_terms_days": 30,
             "trend_months_lookback": 6,
             "min_records_for_trend": 3,
-            "max_score": 100.0
+            "max_score": 100.0,
+            "max_score_worsening_trend": 84.0,
+            "fallback_to_old_data_if_no_recent": True
         },
         "rating_weights": {
-            "avg_collection_days": 0.35,
+            "avg_collection_days": 0.30,
             "collection_stability": 0.25,
-            "overdue_ratio": 0.30,
-            "trend": 0.10
+            "overdue_ratio": 0.25,
+            "trend": 0.20
         },
         "rating_tiers": [
             {"rating": "优质", "min_score": 85.0, "max_score": 999.0},
@@ -71,8 +73,7 @@ def get_default_config() -> Dict[str, Any]:
             },
             "overdue": {
                 "low": 0.10, "medium": 0.30, "high": 0.50,
-                "score_low": 100.0, "score_medium": 50.0, "score_high": 0.0,
-                "range_low_to_medium": 20.0, "range_medium_to_high": 50.0
+                "score_low": 100.0, "score_medium": 50.0, "score_high": 0.0
             },
             "trend": {
                 "improving_slope_threshold": -0.5, "worsening_slope_threshold": 0.5,
@@ -488,13 +489,27 @@ class CreditRatingSystem:
                 'score': 70.0, 'weight': self.rating_weights['trend'], 'weighted': 7.0
             }
         
-        total_score = sum(item['weighted'] for item in score_breakdown.values())
+        raw_total_score = sum(item['weighted'] for item in score_breakdown.values())
         
         if metrics.trend_direction == 'worsening':
-            max_score_for_worsening = self.config["general"].get("max_score_worsening_trend", 95.0)
-            total_score = max(0.0, min(total_score, max_score_for_worsening))
+            max_score_for_worsening = self.config["general"].get("max_score_worsening_trend", 84.0)
+            effective_max_score = max_score_for_worsening
         else:
-            total_score = max(0.0, min(total_score, self.max_score))
+            effective_max_score = self.max_score
+        
+        if raw_total_score > effective_max_score:
+            compression_ratio = effective_max_score / raw_total_score
+            for key in score_breakdown:
+                score_breakdown[key]['weighted'] = round(
+                    score_breakdown[key]['weighted'] * compression_ratio, 4
+                )
+            total_score = effective_max_score
+        elif raw_total_score < 0:
+            total_score = 0.0
+        else:
+            total_score = raw_total_score
+        
+        total_score = max(0.0, min(total_score, effective_max_score))
         
         try:
             rating = self._determine_rating(total_score)
@@ -707,11 +722,13 @@ class RatingReportGenerator:
         report_parts.append("")
         
         rating_counts = defaultdict(int)
+        trend_counts = defaultdict(int)
         total_amount = 0.0
         overdue_amount = 0.0
         
         for rating in all_ratings:
             rating_counts[rating.rating] += 1
+            trend_counts[rating.metrics.trend_direction] += 1
             total_amount += rating.metrics.total_amount
             overdue_amount += rating.metrics.overdue_amount
         
@@ -736,7 +753,20 @@ class RatingReportGenerator:
             report_parts.append(f"  {tier_name}客户: {count}家 ({percentage:.1f}%)")
         
         report_parts.append("")
-        report_parts.append("二、客户评级详情")
+        report_parts.append("二、回款趋势统计")
+        report_parts.append("-" * 70)
+        
+        trend_desc = {'improving': '改善中', 'stable': '稳定', 'worsening': '恶化中'}
+        for trend_key in ['improving', 'stable', 'worsening']:
+            count = trend_counts.get(trend_key, 0)
+            if all_ratings:
+                percentage = (count / len(all_ratings) * 100)
+            else:
+                percentage = 0.0
+            report_parts.append(f"  {trend_desc.get(trend_key, trend_key)}: {count}家 ({percentage:.1f}%)")
+        
+        report_parts.append("")
+        report_parts.append("三、客户评级详情")
         report_parts.append("-" * 70)
         
         sorted_ratings = sorted(all_ratings, key=lambda r: r.score, reverse=True)

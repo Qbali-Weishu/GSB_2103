@@ -475,6 +475,92 @@ class TestDataLoadingAndValidation(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(self.analyzer.records[0].customer_name, 
                         self.config["error_handling"]["missing_customer_name"])
+    
+    def test_mixed_credit_terms_same_customer(self):
+        rows = [
+            {
+                '客户名称': '混合信用期限客户',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-02-05',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            },
+            {
+                '客户名称': '混合信用期限客户',
+                '发票日期': '2024-02-01',
+                '实际回款日期': '2024-03-10',
+                '发票金额': '15000',
+                '信用期限天数': '45'
+            },
+            {
+                '客户名称': '混合信用期限客户',
+                '发票日期': '2024-03-01',
+                '实际回款日期': '2024-04-01',
+                '发票金额': '20000',
+                '信用期限天数': '60'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        count = self.analyzer.load_data_from_csv(filepath)
+        
+        self.assertEqual(count, 3)
+        self.assertEqual(len(self.analyzer.records), 3)
+        
+        record1 = self.analyzer.records[0]
+        record2 = self.analyzer.records[1]
+        record3 = self.analyzer.records[2]
+        
+        self.assertEqual(record1.credit_terms_days, 30)
+        self.assertEqual(record2.credit_terms_days, 45)
+        self.assertEqual(record3.credit_terms_days, 60)
+        
+        self.assertEqual(record1.collection_days, 35)
+        self.assertEqual(record2.collection_days, 38)
+        self.assertEqual(record3.collection_days, 31)
+        
+        self.assertTrue(record1.is_overdue)
+        self.assertFalse(record2.is_overdue)
+        self.assertFalse(record3.is_overdue)
+        
+        metrics = self.analyzer._calculate_customer_metrics("混合信用期限客户", self.analyzer.records)
+        
+        expected_avg = (35 + 38 + 31) / 3
+        self.assertAlmostEqual(metrics.avg_collection_days, expected_avg, places=2)
+        
+        self.assertEqual(metrics.overdue_invoices, 1)
+        self.assertAlmostEqual(metrics.overdue_ratio, 1/3, places=2)
+    
+    def test_mixed_credit_terms_different_customers(self):
+        rows = [
+            {
+                '客户名称': '客户A',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-02-05',
+                '发票金额': '10000',
+                '信用期限天数': '30'
+            },
+            {
+                '客户名称': '客户B',
+                '发票日期': '2024-01-01',
+                '实际回款日期': '2024-02-20',
+                '发票金额': '15000',
+                '信用期限天数': '45'
+            }
+        ]
+        
+        filepath = self.create_test_csv(rows)
+        count = self.analyzer.load_data_from_csv(filepath)
+        
+        self.assertEqual(count, 2)
+        
+        all_metrics = self.analyzer.calculate_all_metrics()
+        
+        self.assertEqual(len(all_metrics), 2)
+        
+        customer_names = list(all_metrics.keys())
+        self.assertIn('客户A', customer_names)
+        self.assertIn('客户B', customer_names)
 
 
 class TestEdgeCases(unittest.TestCase):

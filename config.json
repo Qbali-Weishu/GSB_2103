@@ -4,15 +4,15 @@
         "trend_months_lookback": 6,
         "min_records_for_trend": 3,
         "max_score": 100.0,
-        "max_score_worsening_trend": 95.0,
-        "fallback_to_old_data_if_no_recent": false
+        "max_score_worsening_trend": 84.0,
+        "fallback_to_old_data_if_no_recent": true
     },
     
     "rating_weights": {
-        "avg_collection_days": 0.35,
+        "avg_collection_days": 0.30,
         "collection_stability": 0.25,
-        "overdue_ratio": 0.30,
-        "trend": 0.10
+        "overdue_ratio": 0.25,
+        "trend": 0.20
     },
     
     "rating_tiers": [
@@ -55,9 +55,7 @@
             "high": 0.50,
             "score_low": 100.0,
             "score_medium": 50.0,
-            "score_high": 0.0,
-            "range_low_to_medium": 20.0,
-            "range_medium_to_high": 50.0
+            "score_high": 0.0
         },
         
         "trend": {
